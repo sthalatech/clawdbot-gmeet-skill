@@ -1,0 +1,644 @@
+#!/usr/bin/env python3
+"""
+Google Meet CLI - Join and control Google Meet calls via headless browser.
+Uses Chrome DevTools Protocol (CDP) for browser automation.
+"""
+
+import argparse
+import base64
+import json
+import os
+import sys
+import time
+from pathlib import Path
+from urllib.parse import urlparse
+
+try:
+    import requests
+    import websocket
+except ImportError as e:
+    print(f"Error: Required library missing: {e}", file=sys.stderr)
+    print("Install with: pip3 install requests websocket-client", file=sys.stderr)
+    sys.exit(1)
+
+# Browser control URL (from clawdbot gateway)
+BROWSER_CONTROL_URL = os.environ.get("CLAWDBOT_BROWSER_URL", "http://127.0.0.1:8082")
+CDP_URL = os.environ.get("CLAWDBOT_CDP_URL", "http://127.0.0.1:8091")
+
+# Google Meet base URL
+MEET_BASE_URL = "https://meet.google.com"
+
+
+class CDPClient:
+    """Chrome DevTools Protocol client."""
+    
+    def __init__(self, cdp_url=CDP_URL):
+        self.cdp_url = cdp_url.rstrip("/")
+        self.ws = None
+        self.msg_id = 0
+        self._connect()
+    
+    def _connect(self):
+        """Connect to CDP websocket."""
+        try:
+            # Get target info
+            targets = requests.get(f"{self.cdp_url}/json", timeout=5).json()
+            if not targets:
+                raise Exception("No browser targets found")
+            
+            # Find page target
+            page_target = None
+            for t in targets:
+                if t.get("type") == "page":
+                    page_target = t
+                    break
+            
+            if not page_target:
+                raise Exception("No page target found")
+            
+            ws_url = page_target["webSocketDebuggerUrl"]
+            self.ws = websocket.create_connection(ws_url, timeout=30)
+            
+        except requests.exceptions.ConnectionError:
+            print(f"Error: Can't connect to CDP at {self.cdp_url}", file=sys.stderr)
+            print("Make sure clawdbot browser is running:", file=sys.stderr)
+            print("  clawdbot browser start --url http://127.0.0.1:8082/", file=sys.stderr)
+            sys.exit(1)
+    
+    def send(self, method, params=None):
+        """Send CDP command and wait for response."""
+        self.msg_id += 1
+        msg = {"id": self.msg_id, "method": method, "params": params or {}}
+        self.ws.send(json.dumps(msg))
+        
+        while True:
+            response = json.loads(self.ws.recv())
+            if response.get("id") == self.msg_id:
+                if "error" in response:
+                    raise Exception(f"CDP error: {response['error']}")
+                return response.get("result", {})
+    
+    def navigate(self, url, timeout=30):
+        """Navigate to URL."""
+        result = self.send("Page.navigate", {"url": url})
+        time.sleep(2)  # Wait for initial load
+        return result
+    
+    def eval(self, expression, return_value=True):
+        """Evaluate JavaScript expression."""
+        result = self.send("Runtime.evaluate", {
+            "expression": expression,
+            "returnByValue": return_value,
+            "awaitPromise": True
+        })
+        value = result.get("result", {}).get("value")
+        return value
+    
+    def screenshot(self, path=None):
+        """Take screenshot."""
+        result = self.send("Page.captureScreenshot", {"format": "png"})
+        data = result.get("data")
+        
+        if path and data:
+            img_bytes = base64.b64decode(data)
+            with open(path, "wb") as f:
+                f.write(img_bytes)
+            return path
+        return data
+    
+    def close(self):
+        """Close websocket connection."""
+        if self.ws:
+            self.ws.close()
+
+
+class MeetController:
+    """Google Meet controller using CDP."""
+    
+    def __init__(self):
+        self.cdp = CDPClient()
+    
+    def get_current_url(self):
+        """Get current page URL."""
+        return self.cdp.eval("window.location.href")
+    
+    def is_in_meeting(self):
+        """Check if currently in a meeting."""
+        url = self.get_current_url()
+        return url and "meet.google.com" in url and len(url.split("/")[-1]) > 5
+    
+    def join(self, meeting_id, mute=True, no_video=True, name=None):
+        """Join a Google Meet meeting."""
+        # Parse meeting ID
+        if meeting_id.startswith("http"):
+            parsed = urlparse(meeting_id)
+            meeting_id = parsed.path.strip("/")
+        
+        meeting_id = meeting_id.replace(" ", "").lower()
+        meeting_url = f"{MEET_BASE_URL}/{meeting_id}"
+        
+        print(f"Joining meeting: {meeting_url}")
+        
+        # Navigate to meeting
+        self.cdp.navigate(meeting_url)
+        time.sleep(3)
+        
+        # Wait for page to load
+        print("Waiting for page to load...")
+        for _ in range(15):
+            try:
+                ready = self.cdp.eval("""
+                    (function() {
+                        return document.querySelector('button[jsname="Qx7uuf"]') !== null ||
+                               document.querySelector('[data-mdc-dialog-action="join"]') !== null ||
+                               document.querySelector('[aria-label*="Ask to join"]') !== null ||
+                               document.querySelector('[aria-label*="Join now"]') !== null ||
+                               document.querySelector('input[aria-label*="name"]') !== null;
+                    })()
+                """)
+                if ready:
+                    break
+            except:
+                pass
+            time.sleep(1)
+        
+        # Pre-join: Mute mic if requested
+        if mute:
+            print("Muting microphone...")
+            self.cdp.eval("""
+                (function() {
+                    const micBtn = document.querySelector('[data-is-muted="false"][aria-label*="microphone"]') ||
+                                  document.querySelector('button[aria-label*="Turn off microphone"]');
+                    if (micBtn) micBtn.click();
+                })()
+            """)
+            time.sleep(0.5)
+        
+        # Pre-join: Turn off camera if requested
+        if no_video:
+            print("Turning off camera...")
+            self.cdp.eval("""
+                (function() {
+                    const camBtn = document.querySelector('[data-is-muted="false"][aria-label*="camera"]') ||
+                                  document.querySelector('button[aria-label*="Turn off camera"]');
+                    if (camBtn) camBtn.click();
+                })()
+            """)
+            time.sleep(0.5)
+        
+        # Set name if provided
+        if name:
+            print(f"Setting name to: {name}")
+            escaped_name = name.replace("'", "\\'")
+            self.cdp.eval(f"""
+                (function() {{
+                    const nameInput = document.querySelector('input[aria-label*="name"]');
+                    if (nameInput) {{
+                        nameInput.value = '{escaped_name}';
+                        nameInput.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                    }}
+                }})()
+            """)
+            time.sleep(0.5)
+        
+        # Click join button
+        print("Clicking join button...")
+        joined = self.cdp.eval("""
+            (function() {
+                const joinBtn = document.querySelector('[data-mdc-dialog-action="join"]') ||
+                               document.querySelector('button[jsname="Qx7uuf"]') ||
+                               document.querySelector('[aria-label*="Ask to join"]') ||
+                               document.querySelector('[aria-label*="Join now"]');
+                if (joinBtn) {
+                    joinBtn.click();
+                    return true;
+                }
+                return false;
+            })()
+        """)
+        
+        if not joined:
+            print("Warning: Could not find join button. Taking screenshot for debug...")
+            self.screenshot("/tmp/meet-debug.png")
+            print("Screenshot saved to /tmp/meet-debug.png")
+            return False
+        
+        print("Join request sent. Waiting to be admitted...")
+        time.sleep(3)
+        
+        # Check if we're in the meeting
+        in_meeting = self.cdp.eval("""
+            (function() {
+                return document.querySelector('[aria-label="Leave call"]') !== null ||
+                       document.querySelector('[data-call-active="true"]') !== null;
+            })()
+        """)
+        
+        if in_meeting:
+            print("✓ Successfully joined meeting!")
+            return True
+        else:
+            print("Waiting for host to admit (or already in waiting room)...")
+            return True
+    
+    def leave(self):
+        """Leave the current meeting."""
+        print("Leaving meeting...")
+        left = self.cdp.eval("""
+            (function() {
+                const leaveBtn = document.querySelector('[aria-label="Leave call"]') ||
+                                document.querySelector('button[aria-label*="Leave"]');
+                if (leaveBtn) {
+                    leaveBtn.click();
+                    return true;
+                }
+                return false;
+            })()
+        """)
+        
+        if left:
+            print("✓ Left meeting")
+            return True
+        else:
+            print("Could not find leave button")
+            return False
+    
+    def mute(self):
+        """Mute microphone."""
+        self.cdp.eval("""
+            (function() {
+                const micBtn = document.querySelector('[data-is-muted="false"][aria-label*="microphone"]') ||
+                              document.querySelector('button[aria-label*="Turn off microphone"]');
+                if (micBtn) micBtn.click();
+            })()
+        """)
+        print("✓ Muted")
+    
+    def unmute(self):
+        """Unmute microphone."""
+        self.cdp.eval("""
+            (function() {
+                const micBtn = document.querySelector('[data-is-muted="true"][aria-label*="microphone"]') ||
+                              document.querySelector('button[aria-label*="Turn on microphone"]');
+                if (micBtn) micBtn.click();
+            })()
+        """)
+        print("✓ Unmuted")
+    
+    def video_on(self):
+        """Turn on camera."""
+        self.cdp.eval("""
+            (function() {
+                const camBtn = document.querySelector('[data-is-muted="true"][aria-label*="camera"]') ||
+                              document.querySelector('button[aria-label*="Turn on camera"]');
+                if (camBtn) camBtn.click();
+            })()
+        """)
+        print("✓ Camera on")
+    
+    def video_off(self):
+        """Turn off camera."""
+        self.cdp.eval("""
+            (function() {
+                const camBtn = document.querySelector('[data-is-muted="false"][aria-label*="camera"]') ||
+                              document.querySelector('button[aria-label*="Turn off camera"]');
+                if (camBtn) camBtn.click();
+            })()
+        """)
+        print("✓ Camera off")
+    
+    def send_chat(self, message):
+        """Send a chat message."""
+        # Open chat panel if not open
+        self.cdp.eval("""
+            (function() {
+                const chatBtn = document.querySelector('[aria-label*="Chat with everyone"]') ||
+                               document.querySelector('[aria-label*="chat"]') ||
+                               document.querySelector('[data-panel-id="2"]');
+                if (chatBtn && !document.querySelector('textarea[aria-label*="message"]')) {
+                    chatBtn.click();
+                }
+            })()
+        """)
+        time.sleep(1)
+        
+        # Type and send message
+        escaped_msg = message.replace("'", "\\'").replace("\n", "\\n")
+        sent = self.cdp.eval(f"""
+            (function() {{
+                const input = document.querySelector('textarea[aria-label*="message"]') ||
+                             document.querySelector('textarea[placeholder*="message"]');
+                if (input) {{
+                    input.value = '{escaped_msg}';
+                    input.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                    
+                    setTimeout(() => {{
+                        const sendBtn = document.querySelector('button[aria-label="Send"]') ||
+                                       document.querySelector('button[aria-label*="Send a message"]');
+                        if (sendBtn) sendBtn.click();
+                    }}, 100);
+                    return true;
+                }}
+                return false;
+            }})()
+        """)
+        
+        if sent:
+            print(f"✓ Sent: {message}")
+        else:
+            print("Could not send message (chat panel may not be available)")
+    
+    def read_chat(self, limit=10):
+        """Read recent chat messages."""
+        messages = self.cdp.eval(f"""
+            (function() {{
+                const msgs = Array.from(document.querySelectorAll('[data-message-id]')).slice(-{limit});
+                return msgs.map(m => ({{
+                    sender: m.querySelector('[data-sender-name]')?.textContent || 'Unknown',
+                    text: m.querySelector('[data-message-text]')?.textContent || m.textContent?.substring(0, 200)
+                }}));
+            }})()
+        """)
+        return messages or []
+    
+    def get_participants(self):
+        """Get list of participants."""
+        # Open participants panel
+        self.cdp.eval("""
+            (function() {
+                const btn = document.querySelector('[aria-label*="participant"]') ||
+                           document.querySelector('[aria-label*="people"]') ||
+                           document.querySelector('[data-panel-id="1"]');
+                if (btn) btn.click();
+            })()
+        """)
+        time.sleep(1)
+        
+        participants = self.cdp.eval("""
+            (function() {
+                const items = document.querySelectorAll('[data-participant-id]');
+                return Array.from(items).map(p => ({
+                    name: p.querySelector('[data-self-name]')?.textContent || 
+                          p.textContent?.split('\\n')[0]?.trim() || 'Unknown',
+                    id: p.getAttribute('data-participant-id')
+                }));
+            })()
+        """)
+        return participants or []
+    
+    def toggle_captions(self, enable=True):
+        """Toggle closed captions."""
+        action = "true" if enable else "false"
+        self.cdp.eval(f"""
+            (function() {{
+                const btn = document.querySelector('[aria-label*="caption"]') ||
+                           document.querySelector('[aria-label*="subtitle"]');
+                if (btn) {{
+                    const isOn = btn.getAttribute('aria-pressed') === 'true';
+                    if ({action} !== isOn) btn.click();
+                }}
+            }})()
+        """)
+        print(f"✓ Captions {'enabled' if enable else 'disabled'}")
+    
+    def read_captions(self):
+        """Read current captions."""
+        captions = self.cdp.eval("""
+            (function() {
+                const container = document.querySelector('[class*="caption"]') ||
+                                 document.querySelector('[class*="subtitle"]');
+                return container ? container.textContent : '';
+            })()
+        """)
+        return captions or ""
+    
+    def screenshot(self, path):
+        """Take a screenshot."""
+        result = self.cdp.screenshot(path)
+        print(f"✓ Screenshot saved to: {path}")
+        return result
+    
+    def status(self):
+        """Get current meeting status."""
+        url = self.get_current_url()
+        in_meeting = self.is_in_meeting()
+        
+        info = {
+            "url": url,
+            "in_meeting": in_meeting,
+        }
+        
+        if in_meeting:
+            participants = self.get_participants()
+            info["participants"] = len(participants)
+            info["mic_muted"] = self.cdp.eval("""
+                document.querySelector('[data-is-muted="true"][aria-label*="microphone"]') !== null
+            """)
+            info["camera_off"] = self.cdp.eval("""
+                document.querySelector('[data-is-muted="true"][aria-label*="camera"]') !== null
+            """)
+        
+        return info
+
+
+# ============== CLI Commands ==============
+
+def cmd_join(args):
+    """Join a meeting."""
+    ctrl = MeetController()
+    ctrl.join(
+        args.meeting_id,
+        mute=args.mute,
+        no_video=args.no_video,
+        name=args.name
+    )
+
+
+def cmd_leave(args):
+    """Leave meeting."""
+    ctrl = MeetController()
+    ctrl.leave()
+
+
+def cmd_mute(args):
+    """Mute microphone."""
+    ctrl = MeetController()
+    ctrl.mute()
+
+
+def cmd_unmute(args):
+    """Unmute microphone."""
+    ctrl = MeetController()
+    ctrl.unmute()
+
+
+def cmd_video(args):
+    """Control video."""
+    ctrl = MeetController()
+    if args.state == "on":
+        ctrl.video_on()
+    else:
+        ctrl.video_off()
+
+
+def cmd_chat(args):
+    """Send or read chat."""
+    ctrl = MeetController()
+    
+    if args.read:
+        messages = ctrl.read_chat(limit=args.limit)
+        for msg in messages:
+            print(f"{msg.get('sender', 'Unknown')}: {msg.get('text', '')}")
+    elif args.message:
+        ctrl.send_chat(args.message)
+    else:
+        print("Specify --read or provide a message")
+
+
+def cmd_participants(args):
+    """List participants."""
+    ctrl = MeetController()
+    participants = ctrl.get_participants()
+    
+    if args.count:
+        print(len(participants))
+    else:
+        for p in participants:
+            print(f"- {p.get('name', 'Unknown')}")
+        print(f"\nTotal: {len(participants)}")
+
+
+def cmd_captions(args):
+    """Control captions."""
+    ctrl = MeetController()
+    
+    if args.on:
+        ctrl.toggle_captions(True)
+    elif args.off:
+        ctrl.toggle_captions(False)
+    elif args.read:
+        print(ctrl.read_captions())
+    elif args.save:
+        captions = ctrl.read_captions()
+        with open(args.save, "w") as f:
+            f.write(captions)
+        print(f"Saved to {args.save}")
+
+
+def cmd_screenshot(args):
+    """Take screenshot."""
+    ctrl = MeetController()
+    ctrl.screenshot(args.path)
+
+
+def cmd_status(args):
+    """Get meeting status."""
+    ctrl = MeetController()
+    status = ctrl.status()
+    
+    if args.json:
+        print(json.dumps(status, indent=2))
+    else:
+        for k, v in status.items():
+            print(f"{k}: {v}")
+
+
+def cmd_auth(args):
+    """Login to Google account."""
+    print("Opening browser for Google login...")
+    
+    ctrl = MeetController()
+    ctrl.cdp.navigate("https://accounts.google.com")
+    
+    print("\nBrowser navigated to Google login.")
+    print("Complete the login process.")
+    print("The session will be saved in the browser profile.")
+    print("\nOnce logged in, you can use meet-cli normally.")
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Google Meet CLI - Control meetings via headless browser",
+        formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    subparsers = parser.add_subparsers(dest="command", help="Commands")
+    
+    # join
+    sub = subparsers.add_parser("join", help="Join a meeting")
+    sub.add_argument("meeting_id", help="Meeting code or URL")
+    sub.add_argument("--mute", action="store_true", default=True, help="Join muted (default)")
+    sub.add_argument("--no-mute", dest="mute", action="store_false", help="Join with mic on")
+    sub.add_argument("--no-video", action="store_true", default=True, help="Join without video (default)")
+    sub.add_argument("--video", dest="no_video", action="store_false", help="Join with video")
+    sub.add_argument("--name", help="Display name")
+    sub.set_defaults(func=cmd_join)
+    
+    # leave
+    sub = subparsers.add_parser("leave", help="Leave meeting")
+    sub.set_defaults(func=cmd_leave)
+    
+    # mute
+    sub = subparsers.add_parser("mute", help="Mute microphone")
+    sub.set_defaults(func=cmd_mute)
+    
+    # unmute
+    sub = subparsers.add_parser("unmute", help="Unmute microphone")
+    sub.set_defaults(func=cmd_unmute)
+    
+    # video
+    sub = subparsers.add_parser("video", help="Control video")
+    sub.add_argument("state", choices=["on", "off"], help="Video state")
+    sub.set_defaults(func=cmd_video)
+    
+    # chat
+    sub = subparsers.add_parser("chat", help="Send/read chat")
+    sub.add_argument("message", nargs="?", help="Message to send")
+    sub.add_argument("--read", action="store_true", help="Read chat messages")
+    sub.add_argument("--limit", type=int, default=10, help="Number of messages to read")
+    sub.set_defaults(func=cmd_chat)
+    
+    # participants
+    sub = subparsers.add_parser("participants", help="List participants")
+    sub.add_argument("--count", action="store_true", help="Just show count")
+    sub.set_defaults(func=cmd_participants)
+    
+    # captions
+    sub = subparsers.add_parser("captions", help="Control captions")
+    sub.add_argument("--on", action="store_true", help="Enable captions")
+    sub.add_argument("--off", action="store_true", help="Disable captions")
+    sub.add_argument("--read", action="store_true", help="Read current captions")
+    sub.add_argument("--save", help="Save captions to file")
+    sub.set_defaults(func=cmd_captions)
+    
+    # screenshot
+    sub = subparsers.add_parser("screenshot", help="Take screenshot")
+    sub.add_argument("path", help="Output file path")
+    sub.set_defaults(func=cmd_screenshot)
+    
+    # status
+    sub = subparsers.add_parser("status", help="Get meeting status")
+    sub.add_argument("--json", action="store_true", help="JSON output")
+    sub.set_defaults(func=cmd_status)
+    
+    # auth
+    sub = subparsers.add_parser("auth", help="Login to Google")
+    sub.set_defaults(func=cmd_auth)
+    
+    args = parser.parse_args()
+    
+    if not args.command:
+        parser.print_help()
+        return 1
+    
+    try:
+        return args.func(args) or 0
+    except KeyboardInterrupt:
+        print("\nInterrupted")
+        return 130
+    except Exception as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
