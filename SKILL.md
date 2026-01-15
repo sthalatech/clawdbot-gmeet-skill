@@ -188,3 +188,22 @@ Ensure `google-chrome` is in PATH and browser config is set in clawdbot.json.
 - For real participation with audio, use headed mode or a different tool
 - Google Meet UI changes frequently - selectors may need updates
 - Rate limit your interactions to avoid being flagged
+
+## Linux Setup Note
+
+On Linux, you may need to create a Chrome wrapper script to allow WebSocket connections:
+
+```bash
+# Create wrapper
+sudo tee /usr/local/bin/google-chrome-meet << 'WRAPPER'
+#!/bin/bash
+exec /usr/bin/google-chrome --remote-allow-origins=* "$@"
+WRAPPER
+sudo chmod +x /usr/local/bin/google-chrome-meet
+
+# Update clawdbot config
+# In ~/.clawdbot/clawdbot.json, set:
+# "browser": {
+#   "executablePath": "/usr/local/bin/google-chrome-meet"
+# }
+```

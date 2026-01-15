@@ -109,3 +109,17 @@ meet-cli status
 ## License
 
 MIT
+
+## Linux Workaround
+
+If you see WebSocket connection errors (403 Forbidden), create a Chrome wrapper:
+
+```bash
+sudo tee /usr/local/bin/google-chrome-meet << 'WRAPPER'
+#!/bin/bash
+exec /usr/bin/google-chrome --remote-allow-origins=* "$@"
+WRAPPER
+sudo chmod +x /usr/local/bin/google-chrome-meet
+```
+
+Then set `browser.executablePath` to `/usr/local/bin/google-chrome-meet` in your clawdbot config.
